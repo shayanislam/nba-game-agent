@@ -9,6 +9,57 @@ import pandas as pd
 
 ROLL_STATS = ["PTS", "OPP_PTS", "PLUS_MINUS", "FG_PCT", "FG3_PCT", "TOV", "REB", "AST", "WIN"]
 
+# Elo settings, following the widely used FiveThirtyEight NBA approach.
+ELO_START = 1500.0
+ELO_K = 20.0
+ELO_HOME_ADV = 100.0     # home court is worth about 100 Elo points
+ELO_CARRYOVER = 0.75     # between seasons, keep 75% of a rating's distance from 1500
+
+
+def compute_elo(games: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Walk through every game in date order and track each team's Elo rating.
+
+    Returns (pregame, ratings):
+      pregame: one row per GAME_ID with HOME_ELO and AWAY_ELO *before* the game
+               was played, so a game's result never leaks into its own features.
+      ratings: each team abbreviation's rating after its latest game.
+    Wins against strong teams and wins by large margins move ratings more.
+    """
+    tg = _team_games(games)
+    home = tg[tg["HOME"] == 1].set_index("GAME_ID")
+    away = tg[tg["HOME"] == 0].set_index("GAME_ID")
+    common = home.index.intersection(away.index)
+    g = pd.DataFrame({
+        "GAME_DATE": home.loc[common, "GAME_DATE"], "SEASON": home.loc[common, "SEASON"],
+        "HOME": home.loc[common, "TEAM_ABBREVIATION"], "AWAY": away.loc[common, "TEAM_ABBREVIATION"],
+        "HOME_PTS": home.loc[common, "PTS"], "AWAY_PTS": away.loc[common, "PTS"],
+    }).sort_values(["GAME_DATE"]).reset_index(names="GAME_ID")
+
+    ratings: dict[str, float] = {}
+    last_season: dict[str, str] = {}
+    rows = []
+    for r in g.itertuples(index=False):
+        for team in (r.HOME, r.AWAY):
+            if team not in ratings:
+                ratings[team] = ELO_START
+            elif last_season[team] != r.SEASON:  # new season: regress toward the mean
+                ratings[team] = ELO_CARRYOVER * ratings[team] + (1 - ELO_CARRYOVER) * ELO_START
+            last_season[team] = r.SEASON
+        h, a = ratings[r.HOME], ratings[r.AWAY]
+        rows.append((r.GAME_ID, h, a))
+
+        expected_home = 1 / (1 + 10 ** (-(h + ELO_HOME_ADV - a) / 400))
+        home_won = r.HOME_PTS > r.AWAY_PTS
+        margin = abs(r.HOME_PTS - r.AWAY_PTS)
+        winner_edge = (h + ELO_HOME_ADV - a) if home_won else (a - h - ELO_HOME_ADV)
+        mov_mult = ((margin + 3) ** 0.8) / (7.5 + 0.006 * winner_edge)
+        shift = ELO_K * mov_mult * (float(home_won) - expected_home)
+        ratings[r.HOME] = h + shift
+        ratings[r.AWAY] = a - shift
+
+    pregame = pd.DataFrame(rows, columns=["GAME_ID", "HOME_ELO", "AWAY_ELO"]).set_index("GAME_ID")
+    return pregame, ratings
+
 
 def _team_games(games: pd.DataFrame) -> pd.DataFrame:
     """Add opponent points, home flag and win flag to the team-game rows."""
@@ -60,6 +111,8 @@ def build_game_features(games: pd.DataFrame, window: int = 10, min_games: int = 
     feats["AWAY_TEAM"] = away["TEAM_ABBREVIATION"]
     for col in [f"R{window}_{c}" for c in ROLL_STATS] + ["SEASON_WIN_PCT"]:
         feats[f"DIFF_{col}"] = home[col] - away[col]
+    elo, _ = compute_elo(games)
+    feats["DIFF_ELO"] = elo.loc[common, "HOME_ELO"] - elo.loc[common, "AWAY_ELO"]
     feats["HOME_REST"] = home["REST_DAYS"]
     feats["AWAY_REST"] = away["REST_DAYS"]
     feats["HOME_B2B"] = home["BACK_TO_BACK"]
@@ -112,6 +165,9 @@ def matchup_features(games: pd.DataFrame, home_team: str, away_team: str,
             raise ValueError("Give a game_date so rest can be computed, or pass home_rest and away_rest.")
 
     row = {f"DIFF_{c}": h[c] - a[c] for c in [f"R{window}_{s}" for s in ROLL_STATS] + ["SEASON_WIN_PCT"]}
+    _, ratings = compute_elo(games)
+    row["DIFF_ELO"] = ratings[home_team] - ratings[away_team]
+    info["elo"] = {home_team: round(ratings[home_team]), away_team: round(ratings[away_team])}
     row.update(HOME_REST=min(rests["home"], 7), AWAY_REST=min(rests["away"], 7),
                HOME_B2B=int(rests["home"] == 1), AWAY_B2B=int(rests["away"] == 1))
     for side in ("home", "away"):

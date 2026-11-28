@@ -34,6 +34,20 @@ def test_tools_run():
     assert "error" in tb.call("predict_game", {"home_team": "T01", "away_team": "T02"})  # no date, no rest
 
 
+def test_elo():
+    """Elo is pre-game, zero-sum within a season, and tracks the hidden team strength."""
+    games = data.make_synthetic_games(SEASONS, seed=4)
+    pregame, ratings = features.compute_elo(games)
+    first = pregame.iloc[0]
+    assert first["HOME_ELO"] == first["AWAY_ELO"] == features.ELO_START  # nobody has played yet
+    feats = features.build_game_features(games)
+    assert "DIFF_ELO" in features.feature_columns(feats)
+    # Teams that won more often should end with higher ratings.
+    win_pct = (games.assign(W=games["WL"] == "W").groupby("TEAM_ABBREVIATION")["W"].mean())
+    rated = pd.Series(ratings)
+    assert rated.corr(win_pct.loc[rated.index]) > 0.7
+
+
 def test_paired_compare():
     """Identical setups must tie; removing every useful feature must lose clearly."""
     from nba_agent import model

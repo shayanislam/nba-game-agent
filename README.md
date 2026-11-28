@@ -23,7 +23,7 @@ is built around avoiding both:
 | Step | File | What happens |
 |---|---|---|
 | Data | `nba_agent/data.py` | Pulls regular-season team game logs with [`nba_api`](https://github.com/swar/nba_api), cached as CSV |
-| Features | `nba_agent/features.py` | Rolling form over the last 10 games (points, points allowed, +/-, shooting, turnovers, rebounds, assists, wins), season win %, rest days and back-to-backs, as home-minus-away differences |
+| Features | `nba_agent/features.py` | Rolling form over the last 10 games (points, points allowed, +/-, shooting, turnovers, rebounds, assists, wins), season win %, an Elo rating that accounts for strength of schedule, rest days and back-to-backs, as home-minus-away differences |
 | Models | `nba_agent/model.py` | Baseline, logistic regression, random forest and XGBoost; time-series CV, season holdout, permutation importance, calibration plot |
 | Agent | `nba_agent/agent.py` | LLM with tool calling (Claude API). Tools: `load_data`, `run_cross_validation`, `evaluate_holdout_season`, `diagnose_data`, `run_experiment`, `predict_game` |
 
@@ -39,29 +39,29 @@ unseen 2024-25 season (1,148 games).
 | Model | Accuracy | Log loss | Brier | AUC |
 |---|---|---|---|---|
 | Baseline (home win rate) | 0.550 | 0.688 | 0.248 | 0.500 |
-| **Logistic regression** | **0.673** | **0.602** | **0.208** | **0.731** |
-| Random forest | 0.660 | 0.615 | 0.213 | 0.718 |
-| XGBoost | 0.653 | 0.622 | 0.216 | 0.706 |
+| **Logistic regression** | **0.670** | **0.600** | **0.207** | **0.733** |
+| Random forest | 0.661 | 0.610 | 0.211 | 0.723 |
+| XGBoost | 0.653 | 0.621 | 0.216 | 0.712 |
 
-Time-series cross-validation gave the same ranking (logistic regression: 0.649
-accuracy, 0.620 log loss, 0.707 AUC).
+Time-series cross-validation gave the same ranking (logistic regression: 0.655
+accuracy, 0.615 log loss, 0.714 AUC).
 
 **Key findings**
 - The best model beats the home-court baseline by about 12 points of accuracy,
   in line with published NBA prediction models.
 - The simplest model performed best. With noisy outcomes and a few thousand games,
   the tree models gained nothing from their extra flexibility.
-- Season win % was by far the strongest predictor, followed by recent form
-  (last-10 wins and +/-). An away team on a back-to-back was a measurable disadvantage.
+- Elo rating was by far the strongest predictor, followed by recent form
+  (last-10 wins) and season win %. A back-to-back for either team was a measurable
+  disadvantage.
 
 ### Calibration
 
 ![Calibration](images/calibration.png)
 
 All three models are well calibrated on the unseen 2024-25 season: predicted
-probabilities closely match observed home-win rates, with logistic regression slightly
-overconfident at the high end (~86% predicted vs. ~81% observed). No model predicts
-below ~20% or above ~88%, which is appropriate for a sport with frequent upsets.
+probabilities closely match observed home-win rates, and no model makes extreme
+predictions, which is appropriate for a sport with frequent upsets.
 
 ### Agent-driven data experiments
 
@@ -83,6 +83,31 @@ same folds, so any difference comes from the features alone. For each model it r
 the log loss change, how many folds the trial won, and a 95% bootstrap confidence
 interval over per-game differences. The agent only calls a change an improvement when
 that interval excludes zero.
+
+## Web app
+
+`app.py` is a Streamlit web app with four tabs:
+
+- **Predict a game:** pick two teams and a date to get win probabilities, each team's Elo,
+  rest and back-to-back status, and a chart of the factors that drove the prediction.
+- **Model performance:** results on the held-out season and the calibration plot.
+- **Ask the agent:** chat with the agent using your own Anthropic API key (never stored).
+- **How it works:** a short write-up of the pipeline.
+
+Run it locally:
+
+```bash
+streamlit run app.py
+```
+
+### Deploying it (free)
+
+1. Download the data and commit it, since NBA.com often blocks cloud servers:
+   `python main.py update --seasons 2024-25 2025-26 2026-27`, then commit the `data/` folder.
+2. Go to [share.streamlit.io](https://share.streamlit.io), sign in with GitHub, click
+   **Create app**, pick this repo, and set the main file to `app.py`.
+3. To show new games later, run `python main.py update` again and push. The app redeploys
+   automatically.
 
 ## Setup
 
@@ -127,6 +152,28 @@ access. Never report results from synthetic data.
 ```bash
 python -m pytest tests/
 ```
+
+## Elo ratings
+
+Each team carries an Elo rating that updates after every game: wins against strong teams
+and wins by larger margins move it more, and ratings regress 25% toward the average
+between seasons (following FiveThirtyEight's NBA method). Unlike win %, Elo accounts for
+strength of schedule. Ratings are computed before each game, so they never leak a
+game's own result.
+
+**Result:** Elo became the most important feature, largely taking over from season
+win %. A paired time-series cross-validation (same games, same folds) showed that
+removing it makes predictions worse:
+
+| Model | Log loss with Elo | Without Elo | 95% CI of the difference | Verdict |
+|---|---|---|---|---|
+| Logistic regression | 0.6153 | 0.6202 | −0.0099 to −0.0003 | Elo helps |
+| Random forest | 0.6230 | 0.6311 | −0.0113 to −0.0050 | Elo helps |
+| XGBoost | 0.6406 | 0.6464 | −0.0126 to +0.0010 | Inconclusive |
+
+The gain is modest (about 0.005 log loss for the prediction model, whose interval only
+just excludes zero), but Elo is the first change to pass the paired test, after the
+window-size and feature-drop experiments showed no clear difference.
 
 ## Limitations
 
