@@ -27,6 +27,9 @@ and say so. Report what actually helped and what did not.
 - To predict a game, make sure the season containing the game date is loaded, and pass game_date \
 so rest days are computed from the schedule. Report each team's rest and whether either is on a \
 back-to-back. If the tool returns a warning, tell the user.
+- predict_game also returns a predicted margin from the spread model. Give it as e.g. \
+"LAL by 4.5", with its typical error in points. If the spread-implied probability and the \
+classifier's probability disagree by more than about 5 points, mention it.
 - When predicting a game, give the probability, how confident the model is, and the main factors. \
 Remind the user that single NBA games are highly uncertain.
 - Be concise. Use numbers from tool results only."""
@@ -57,6 +60,14 @@ TOOLS = [
     {
         "name": "evaluate_holdout_season",
         "description": "Train on earlier seasons, test on the latest season; saves reports/calibration.png.",
+        "input_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "evaluate_spread_models",
+        "description": ("Evaluate the point-spread models, which predict the home team's margin of victory "
+                        "in points: time-series CV and a holdout on the latest season. Metrics: mean "
+                        "absolute error (MAE) and RMSE in points, R², and how often the predicted margin "
+                        "picks the right winner."),
         "input_schema": {"type": "object", "properties": {}},
     },
     {
@@ -145,6 +156,16 @@ class Toolbox:
         table, info = model.holdout_season(self._active(self.feats, self.dropped))
         return {**info, "results": table.round(4).to_dict("index"), "calibration_plot": "reports/calibration.png"}
 
+    def evaluate_spread_models(self) -> dict:
+        self._require()
+        feats = self._active(self.feats, self.dropped)
+        cv = model.cross_validate_spread(feats)
+        table, info = model.holdout_spread(feats)
+        return {"cross_validation": cv[[c for c in cv.columns if c.endswith("_mean")]].round(3).to_dict("index"),
+                "holdout": {**info, "results": table.round(3).to_dict("index")},
+                "note": ("Errors are in points. The baseline predicts the average home margin every game. "
+                         "test_margin_std is how much real margins vary, for scale.")}
+
     def diagnose_data(self) -> dict:
         self._require()
         return model.data_diagnostics(self._active(self.feats, self.dropped))
@@ -179,9 +200,14 @@ class Toolbox:
                                                  home_rest, away_rest, self.window, game_date)
         x = x[features.feature_columns(feats)]
         p = float(fitted.predict_proba(x)[0, 1])
+        spread_model, sigma = model.fit_final_spread(feats)
+        margin = float(spread_model.predict(x)[0])
         return {"home_team": home_team.upper(), "away_team": away_team.upper(), "game_date": game_date,
-                "model": model_name, "home_win_probability": round(p, 3), "rest": rest_info,
-                "inputs": x.round(3).iloc[0].to_dict()}
+                "model": model_name, "home_win_probability": round(p, 3),
+                "predicted_home_margin": round(margin, 1),
+                "margin_typical_error_points": round(sigma, 1),
+                "spread_implied_home_win_probability": round(model.margin_to_win_prob(margin, sigma), 3),
+                "rest": rest_info, "inputs": x.round(3).iloc[0].to_dict()}
 
     def call(self, name: str, args: dict) -> str:
         try:
@@ -192,11 +218,16 @@ class Toolbox:
 
 
 def run_agent(question: str, toolbox: Toolbox, history: list | None = None,
-              model_id: str = DEFAULT_MODEL, verbose: bool = True) -> tuple[str, list]:
-    """Run one user turn through the tool-use loop. Returns (answer, updated history)."""
+              model_id: str = DEFAULT_MODEL, verbose: bool = True,
+              api_key: str | None = None, on_tool=None) -> tuple[str, list]:
+    """Run one user turn through the tool-use loop. Returns (answer, updated history).
+
+    api_key: use this key instead of the ANTHROPIC_API_KEY environment variable.
+    on_tool: optional callback(name, input) called before each tool runs (used by the web app).
+    """
     import anthropic
 
-    client = anthropic.Anthropic()
+    client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
     messages = (history or []) + [{"role": "user", "content": question}]
     while True:
         resp = client.messages.create(model=model_id, max_tokens=2000, system=SYSTEM_PROMPT,
@@ -210,6 +241,8 @@ def run_agent(question: str, toolbox: Toolbox, history: list | None = None,
             if block.type == "tool_use":
                 if verbose:
                     print(f"  [tool] {block.name}({json.dumps(block.input)})")
+                if on_tool:
+                    on_tool(block.name, block.input)
                 results.append({"type": "tool_result", "tool_use_id": block.id,
                                 "content": toolbox.call(block.name, block.input)})
         messages.append({"role": "user", "content": results})

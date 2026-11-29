@@ -8,12 +8,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 from sklearn.calibration import calibration_curve
-from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.inspection import permutation_importance
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (accuracy_score, brier_score_loss, log_loss, mean_absolute_error,
+                             mean_squared_error, r2_score, roc_auc_score)
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -23,9 +25,9 @@ from .features import feature_columns
 REPORT_DIR = Path(__file__).resolve().parent.parent / "reports"
 
 try:
-    from xgboost import XGBClassifier
+    from xgboost import XGBClassifier, XGBRegressor
 except ImportError:  # xgboost is optional
-    XGBClassifier = None
+    XGBClassifier = XGBRegressor = None
 
 
 def make_models(seed: int = 42) -> dict:
@@ -67,9 +69,9 @@ def cross_validate(feats: pd.DataFrame, n_splits: int = 5) -> pd.DataFrame:
     return summary.sort_values("log_loss_mean")
 
 
-def holdout_season(feats: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Train on all earlier seasons, test on the most recent one. Saves a calibration plot."""
-    test_season = feats["SEASON"].max()
+def holdout_season(feats: pd.DataFrame, test_season: str | None = None) -> tuple[pd.DataFrame, dict]:
+    """Train on all earlier seasons, test on one season (default: the most recent). Saves a calibration plot."""
+    test_season = test_season or feats["SEASON"].max()
     train, test = feats[feats["SEASON"] < test_season], feats[feats["SEASON"] == test_season]
     if train.empty:
         raise ValueError("Holdout needs at least two seasons of data.")
@@ -172,6 +174,87 @@ def paired_cv_compare(current: pd.DataFrame, trial: pd.DataFrame, n_splits: int 
                      "improvement": diff.mean(), "ci95_low": lo, "ci95_high": hi,
                      "folds_trial_won": f"{fold_wins}/{n_splits}", "verdict": verdict})
     return pd.DataFrame(rows).set_index("model")
+
+
+# ---------------------------------------------------------------------------
+# Point-spread models: predict the home team's margin of victory (home - away points).
+# ---------------------------------------------------------------------------
+
+def make_spread_models(seed: int = 42) -> dict:
+    models = {
+        # Predicts the average home margin (home-court advantage) for every game.
+        "baseline_mean_margin": DummyRegressor(strategy="mean"),
+        "ridge_regression": make_pipeline(StandardScaler(), Ridge(alpha=10.0)),
+        "random_forest": RandomForestRegressor(
+            n_estimators=300, max_depth=6, min_samples_leaf=20, random_state=seed, n_jobs=-1),
+    }
+    if XGBRegressor is not None:
+        models["xgboost"] = XGBRegressor(
+            n_estimators=300, max_depth=3, learning_rate=0.03, subsample=0.8,
+            colsample_bytree=0.8, random_state=seed)
+    return models
+
+
+def _spread_scores(y, pred) -> dict:
+    return {
+        "mae_points": mean_absolute_error(y, pred),
+        "rmse_points": float(np.sqrt(mean_squared_error(y, pred))),
+        "r2": r2_score(y, pred),
+        # How often the predicted margin picks the right winner.
+        "winner_accuracy": float(np.mean(np.sign(pred) == np.sign(y))),
+    }
+
+
+def cross_validate_spread(feats: pd.DataFrame, n_splits: int = 5) -> pd.DataFrame:
+    """Expanding-window time-series CV for the margin models."""
+    feats = feats.sort_values("GAME_DATE")
+    X, y = feats[feature_columns(feats)].values, feats["HOME_MARGIN"].values
+    rows = []
+    for name, m in make_spread_models().items():
+        for fold, (tr, te) in enumerate(TimeSeriesSplit(n_splits=n_splits).split(X)):
+            m.fit(X[tr], y[tr])
+            rows.append({"model": name, "fold": fold, **_spread_scores(y[te], m.predict(X[te]))})
+    res = pd.DataFrame(rows)
+    summary = res.groupby("model")[["mae_points", "rmse_points", "r2", "winner_accuracy"]].agg(["mean", "std"])
+    summary.columns = [f"{m}_{s}" for m, s in summary.columns]
+    return summary.sort_values("mae_points_mean")
+
+
+def holdout_spread(feats: pd.DataFrame, test_season: str | None = None) -> tuple[pd.DataFrame, dict]:
+    """Train the margin models on earlier seasons and test on one season (default: the latest)."""
+    test_season = test_season or feats["SEASON"].max()
+    train, test = feats[feats["SEASON"] < test_season], feats[feats["SEASON"] == test_season]
+    if train.empty:
+        raise ValueError("Holdout needs at least two seasons of data.")
+    cols = feature_columns(feats)
+    rows = []
+    for name, m in make_spread_models().items():
+        m.fit(train[cols].values, train["HOME_MARGIN"].values)
+        rows.append({"model": name, **_spread_scores(test["HOME_MARGIN"].values, m.predict(test[cols].values))})
+    table = pd.DataFrame(rows).set_index("model").sort_values("mae_points")
+    return table, {"test_season": test_season, "n_train": len(train), "n_test": len(test),
+                   "test_margin_std": round(float(test["HOME_MARGIN"].std()), 2)}
+
+
+def fit_final_spread(feats: pd.DataFrame, model_name: str = "ridge_regression"):
+    """Fit a margin model on all games. Also returns sigma, the spread of its errors in points,
+    estimated with time-series CV so it reflects out-of-sample uncertainty."""
+    cols = feature_columns(feats)
+    feats = feats.sort_values("GAME_DATE")
+    X, y = feats[cols].values, feats["HOME_MARGIN"].values
+    resid = []
+    for tr, te in TimeSeriesSplit(n_splits=5).split(X):
+        m = make_spread_models()[model_name].fit(X[tr], y[tr])
+        resid.append(y[te] - m.predict(X[te]))
+    sigma = float(np.std(np.concatenate(resid)))
+    final = make_spread_models()[model_name]
+    final.fit(feats[cols], y)
+    return final, sigma
+
+
+def margin_to_win_prob(margin: float, sigma: float) -> float:
+    """Treat the outcome as normally distributed around the predicted margin."""
+    return float(norm.cdf(margin / sigma))
 
 
 def fit_final(feats: pd.DataFrame, model_name: str):

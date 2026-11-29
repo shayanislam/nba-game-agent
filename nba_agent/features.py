@@ -118,6 +118,10 @@ def build_game_features(games: pd.DataFrame, window: int = 10, min_games: int = 
     feats["HOME_B2B"] = home["BACK_TO_BACK"]
     feats["AWAY_B2B"] = away["BACK_TO_BACK"]
     feats["HOME_WIN"] = home["WIN"]
+    # Second target for the spread models: home points minus away points.
+    margins = _team_games(games)
+    margins = margins[margins["HOME"] == 1].set_index("GAME_ID")
+    feats["HOME_MARGIN"] = margins.loc[common, "PTS"] - margins.loc[common, "OPP_PTS"]
 
     enough = (home["GAMES_PLAYED"] >= min_games) & (away["GAMES_PLAYED"] >= min_games)
     feats = feats[enough].dropna()

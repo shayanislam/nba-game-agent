@@ -2,15 +2,18 @@
 
   python main.py evaluate              # run the full pipeline, no LLM needed
   python main.py agent                 # chat with the agent (needs ANTHROPIC_API_KEY)
+  python main.py update                # re-download the seasons into data/ (for the web app)
   add --synthetic to either to test offline with fake data
 """
 import argparse
 
 import pandas as pd
 
+from nba_agent import data
 from nba_agent.agent import DEFAULT_SEASONS, Toolbox, run_agent
 
-pd.set_option("display.width", 140)
+pd.set_option("display.width", 160)
+pd.set_option("display.max_columns", None)
 
 
 def evaluate(tb: Toolbox, seasons):
@@ -28,6 +31,13 @@ def evaluate(tb: Toolbox, seasons):
     for k, v in list(diag["permutation_importance_logloss"].items())[:6]:
         print(f"  {k:28s} {v:.4f}")
     print(f"\nCalibration plot saved to {hold['calibration_plot']}")
+    spread = tb.evaluate_spread_models()
+    print("\nPoint-spread models (predicting home margin of victory, in points)")
+    print("Time-series cross-validation (mean over folds):")
+    print(pd.DataFrame(spread["cross_validation"]).T.round(3), "\n")
+    h = spread["holdout"]
+    print(f"Holdout ({h['test_season']}, real margins vary by about {h['test_margin_std']} points):")
+    print(pd.DataFrame(h["results"]).T.round(3))
 
 
 def chat(tb: Toolbox):
@@ -41,11 +51,21 @@ def chat(tb: Toolbox):
         print(f"\nAgent: {answer}")
 
 
+def update(seasons):
+    """Refresh the cached CSVs. Run locally, then commit data/ so the web app gets new games."""
+    games = data.load_games(seasons, refresh=True)
+    print(f"Saved {len(games) // 2} games through {games['GAME_DATE'].max().date()} "
+          f"for seasons {', '.join(seasons)} in data/")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=["evaluate", "agent"])
+    ap.add_argument("command", choices=["evaluate", "agent", "update"])
     ap.add_argument("--synthetic", action="store_true", help="use fake data (offline testing only)")
     ap.add_argument("--seasons", nargs="+", default=DEFAULT_SEASONS)
     args = ap.parse_args()
-    tb = Toolbox(synthetic=args.synthetic)
-    evaluate(tb, args.seasons) if args.command == "evaluate" else chat(tb)
+    if args.command == "update":
+        update(args.seasons)
+    else:
+        tb = Toolbox(synthetic=args.synthetic)
+        evaluate(tb, args.seasons) if args.command == "evaluate" else chat(tb)
