@@ -24,6 +24,10 @@ and calibration, not accuracy alone.
 run_experiment before recommending them. Only call a change an improvement when its verdict is \
 'trial better' (the 95% confidence interval excludes zero). Treat 'no clear difference' as noise, \
 and say so. Report what actually helped and what did not.
+- For questions about a day's games ("what's on tonight", "predict tonight's games"), use \
+get_schedule or predict_games_on_date. Today's date is {today}.
+- predict_game checks the schedule. If the result has a schedule_note (teams swapped, or the game \
+is not scheduled), always tell the user.
 - To predict a game, make sure the season containing the game date is loaded, and pass game_date \
 so rest days are computed from the schedule. Report each team's rest and whether either is on a \
 back-to-back. If the tool returns a warning, tell the user.
@@ -44,7 +48,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "seasons": {"type": "array", "items": {"type": "string"},
-                            "description": "Seasons like '2022-23'. Default: the last three completed seasons."},
+                            "description": "Seasons like '2022-23'. Default: the current season and the two before it."},
                 "window": {"type": "integer", "description": "Rolling window in games. Default 10."},
                 "min_games": {"type": "integer", "description": "Minimum games played before a game is used. Default 5."},
                 "drop_features": {"type": "array", "items": {"type": "string"},
@@ -92,6 +96,23 @@ TOOLS = [
         },
     },
     {
+        "name": "get_schedule",
+        "description": ("List the NBA games on a date: away and home team, tip-off time (ET), status, and "
+                        "final score for finished games. Defaults to today. Use it to answer 'what games "
+                        "are on' and to find the correct home team before predicting."),
+        "input_schema": {"type": "object", "properties": {
+            "game_date": {"type": "string", "description": "YYYY-MM-DD. Default: today."}}},
+    },
+    {
+        "name": "predict_games_on_date",
+        "description": ("Predict every game on the schedule for a date (default today): win probability, "
+                        "favorite, predicted margin and back-to-backs. For past dates it also shows final "
+                        "scores, whether the model was right, and its record that day."),
+        "input_schema": {"type": "object", "properties": {
+            "game_date": {"type": "string", "description": "YYYY-MM-DD. Default: today."},
+            "model_name": {"type": "string"}}},
+    },
+    {
         "name": "predict_game",
         "description": ("Home-win probability for an upcoming game from each team's form before it. "
                         "Prefer passing game_date: rest days and back-to-backs are then computed from "
@@ -112,7 +133,12 @@ TOOLS = [
     },
 ]
 
-DEFAULT_SEASONS = ["2022-23", "2023-24", "2024-25"]
+_CURRENT = data.season_for_date()
+_START = int(_CURRENT[:4])
+# The agent works with the season in progress plus the two before it.
+DEFAULT_SEASONS = [f"{y}-{(y + 1) % 100:02d}" for y in range(_START - 2, _START + 1)]
+# Evaluation defaults to the three most recent *completed* seasons.
+COMPLETED_SEASONS = [f"{y}-{(y + 1) % 100:02d}" for y in range(_START - 3, _START)]
 
 
 class Toolbox:
@@ -125,6 +151,8 @@ class Toolbox:
         self.window = 10
         self.min_games = 5
         self.dropped: list[str] = []
+        self._schedules: dict[str, pd.DataFrame] = {}
+        self._fit_cache: dict = {}
 
     def _require(self):
         if self.feats is None:
@@ -187,27 +215,126 @@ class Toolbox:
                            "means the CI includes zero."),
                 "comparison": compare.round(4).to_dict("index")}
 
-    def predict_game(self, home_team: str, away_team: str, game_date: str | None = None,
-                     home_rest: int | None = None, away_rest: int | None = None,
-                     model_name: str = "logistic_regression") -> dict:
-        self._require()
-        feats = self._active(self.feats, self.dropped)
-        if game_date is not None:
-            # Train only on games before the date, so past dates can be backtested without leakage.
-            feats = feats[feats["GAME_DATE"] < pd.Timestamp(game_date)]
-        fitted = model.fit_final(feats, model_name)
-        x, rest_info = features.matchup_features(self.games, home_team.upper(), away_team.upper(),
-                                                 home_rest, away_rest, self.window, game_date)
-        x = x[features.feature_columns(feats)]
-        p = float(fitted.predict_proba(x)[0, 1])
-        spread_model, sigma = model.fit_final_spread(feats)
+    # ---------------- schedule ----------------
+
+    def _schedule(self, game_date: str) -> pd.DataFrame:
+        """Schedule rows for the season containing game_date (cached per season)."""
+        if self.synthetic:
+            self._require()
+            return data.schedule_from_games(self.games)
+        season = data.season_for_date(game_date)
+        if season not in self._schedules:
+            self._schedules[season] = data.load_schedule(season)
+        return self._schedules[season]
+
+    def get_schedule(self, game_date: str | None = None) -> dict:
+        game_date = game_date or pd.Timestamp.today().strftime("%Y-%m-%d")
+        sched = self._schedule(game_date)
+        day = sched[sched["GAME_DATE"] == game_date]
+        out = {"date": game_date, "n_games": len(day),
+               "games": [{"away": r.AWAY, "home": r.HOME, "time_et": r.TIME_ET, "status": r.STATUS,
+                          **({"final_score": f"{r.AWAY} {int(r.AWAY_SCORE)} - {r.HOME} {int(r.HOME_SCORE)}"}
+                             if r.STATUS == "final" else {})}
+                         for r in day.itertuples()]}
+        if day.empty:
+            later = sched[sched["GAME_DATE"] > game_date]["GAME_DATE"]
+            out["next_game_date"] = later.min() if not later.empty else None
+        return out
+
+    def _check_schedule(self, home: str, away: str, game_date: str) -> tuple[str, str, str | None, dict | None]:
+        """Match a requested game to the schedule. Returns (home, away, note, scheduled_row)."""
+        try:
+            sched = self._schedule(game_date)
+        except Exception as e:
+            return home, away, f"Schedule unavailable ({type(e).__name__}); could not verify this game.", None
+        day = sched[sched["GAME_DATE"] == game_date]
+        same = day[(day["HOME"] == home) & (day["AWAY"] == away)]
+        if not same.empty:
+            return home, away, None, same.iloc[0].to_dict()
+        flipped = day[(day["HOME"] == away) & (day["AWAY"] == home)]
+        if not flipped.empty:
+            return away, home, (f"The schedule shows {away} at home, so home and away were swapped: "
+                                f"{home} at {away}."), flipped.iloc[0].to_dict()
+        listed = ", ".join(f"{r.AWAY} at {r.HOME}" for r in day.itertuples()) or "none"
+        return home, away, (f"{away} at {home} is not on the schedule for {game_date}. "
+                            f"Games that day: {listed}. Treat this as a hypothetical matchup."), None
+
+    # ---------------- predictions ----------------
+
+    def _fitted(self, game_date: str | None, model_name: str):
+        """Models trained only on games before game_date, cached so a slate of games trains once."""
+        key = (game_date, model_name, self.window, self.min_games, tuple(self.dropped), len(self.feats))
+        if key not in self._fit_cache:
+            feats = self._active(self.feats, self.dropped)
+            if game_date is not None:
+                # Train only on earlier games, so past dates can be backtested without leakage.
+                feats = feats[feats["GAME_DATE"] < pd.Timestamp(game_date)]
+            spread_model, sigma = model.fit_final_spread(feats)
+            self._fit_cache[key] = (model.fit_final(feats, model_name), spread_model, sigma,
+                                    features.feature_columns(feats))
+        return self._fit_cache[key]
+
+    def _predict(self, home: str, away: str, game_date: str | None, home_rest: int | None,
+                 away_rest: int | None, model_name: str) -> dict:
+        clf, spread_model, sigma, cols = self._fitted(game_date, model_name)
+        x, rest_info = features.matchup_features(self.games, home, away, home_rest, away_rest,
+                                                 self.window, game_date)
+        x = x[cols]
+        p = float(clf.predict_proba(x)[0, 1])
         margin = float(spread_model.predict(x)[0])
-        return {"home_team": home_team.upper(), "away_team": away_team.upper(), "game_date": game_date,
-                "model": model_name, "home_win_probability": round(p, 3),
+        return {"home_team": home, "away_team": away, "game_date": game_date, "model": model_name,
+                "home_win_probability": round(p, 3),
                 "predicted_home_margin": round(margin, 1),
                 "margin_typical_error_points": round(sigma, 1),
                 "spread_implied_home_win_probability": round(model.margin_to_win_prob(margin, sigma), 3),
                 "rest": rest_info, "inputs": x.round(3).iloc[0].to_dict()}
+
+    def predict_game(self, home_team: str, away_team: str, game_date: str | None = None,
+                     home_rest: int | None = None, away_rest: int | None = None,
+                     model_name: str = "logistic_regression") -> dict:
+        self._require()
+        home, away, note = home_team.upper(), away_team.upper(), None
+        if game_date is not None:
+            home, away, note, _ = self._check_schedule(home, away, game_date)
+        result = self._predict(home, away, game_date, home_rest, away_rest, model_name)
+        if note:
+            result["schedule_note"] = note
+        return result
+
+    def predict_games_on_date(self, game_date: str | None = None,
+                              model_name: str = "logistic_regression") -> dict:
+        """Predict every game on the schedule for a date. Finished games include the result."""
+        self._require()
+        game_date = game_date or pd.Timestamp.today().strftime("%Y-%m-%d")
+        slate = self.get_schedule(game_date)
+        preds, correct, finals = [], 0, 0
+        for g in slate["games"]:
+            try:
+                r = self._predict(g["home"], g["away"], game_date, None, None, model_name)
+            except ValueError as e:  # e.g. a team with no games loaded yet
+                preds.append({"game": f"{g['away']} at {g['home']}", "error": str(e)})
+                continue
+            p, m = r["home_win_probability"], r["predicted_home_margin"]
+            fav, pts = (g["home"], m) if m >= 0 else (g["away"], -m)
+            row = {"game": f"{g['away']} at {g['home']}", "time_et": g["time_et"], "status": g["status"],
+                   "home_win_probability": p, "favorite": g["home"] if p >= 0.5 else g["away"],
+                   "predicted_margin": f"{fav} by {pts:.1f}",
+                   "back_to_back": [t for side, t in (("home", g["home"]), ("away", g["away"]))
+                                    if r["rest"][side]["back_to_back"]]}
+            if g["status"] == "final":
+                home_won = int(g["final_score"].split(" - ")[1].split()[-1]) > \
+                           int(g["final_score"].split(" - ")[0].split()[-1])
+                row["final_score"] = g["final_score"]
+                row["model_correct"] = (p >= 0.5) == home_won
+                finals += 1
+                correct += int(row["model_correct"])
+            preds.append(row)
+        out = {"date": game_date, "n_games": len(preds), "predictions": preds}
+        if finals:
+            out["record_on_finished_games"] = f"{correct}/{finals}"
+        if "next_game_date" in slate:
+            out["next_game_date"] = slate["next_game_date"]
+        return out
 
     def call(self, name: str, args: dict) -> str:
         try:
@@ -230,7 +357,7 @@ def run_agent(question: str, toolbox: Toolbox, history: list | None = None,
     client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
     messages = (history or []) + [{"role": "user", "content": question}]
     while True:
-        resp = client.messages.create(model=model_id, max_tokens=2000, system=SYSTEM_PROMPT,
+        resp = client.messages.create(model=model_id, max_tokens=2000, system=SYSTEM_PROMPT.replace("{today}", pd.Timestamp.today().strftime("%Y-%m-%d")),
                                       tools=TOOLS, messages=messages)
         messages.append({"role": "assistant", "content": resp.content})
         if resp.stop_reason != "tool_use":

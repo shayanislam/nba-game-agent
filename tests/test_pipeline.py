@@ -48,6 +48,68 @@ def test_elo():
     assert rated.corr(win_pct.loc[rated.index]) > 0.7
 
 
+def test_spread_models():
+    """Margin target is not a feature, and ridge beats the average-margin baseline."""
+    from nba_agent import model
+    feats = features.build_game_features(data.make_synthetic_games(SEASONS, seed=5))
+    assert "HOME_MARGIN" not in features.feature_columns(feats)
+    assert ((feats["HOME_MARGIN"] > 0) == (feats["HOME_WIN"] == 1)).all()
+    table, _ = model.holdout_spread(feats)
+    assert table.loc["ridge_regression", "mae_points"] < table.loc["baseline_mean_margin", "mae_points"]
+    tb = Toolbox(synthetic=True)
+    tb.load_data(SEASONS)
+    pred = tb.predict_game("T01", "T02", home_rest=2, away_rest=2)
+    assert "predicted_home_margin" in pred and pred["margin_typical_error_points"] > 0
+    assert 0 < pred["spread_implied_home_win_probability"] < 1
+
+
+def test_schedule_tools():
+    """Schedule lookups, home/away correction, unscheduled games, and a full day's slate."""
+    assert data.season_for_date("2026-11-30") == "2026-27"
+    assert data.season_for_date("2027-03-15") == "2026-27"
+    assert data.season_for_date("2026-10-21") == "2026-27"
+
+    tb = Toolbox(synthetic=True)
+    tb.load_data(SEASONS)
+    sched = data.schedule_from_games(tb.games)
+    day = sched["GAME_DATE"].iloc[len(sched) // 2]
+    first = sched[sched["GAME_DATE"] == day].iloc[0]
+
+    listed = tb.get_schedule(day)
+    assert listed["n_games"] == (sched["GAME_DATE"] == day).sum()
+
+    right = tb.predict_game(first["HOME"], first["AWAY"], game_date=day)
+    assert "schedule_note" not in right
+    swapped = tb.predict_game(first["AWAY"], first["HOME"], game_date=day)  # home/away reversed
+    assert swapped["home_team"] == first["HOME"] and "swapped" in swapped["schedule_note"]
+
+    playing = set(sched.loc[sched["GAME_DATE"] == day, ["HOME", "AWAY"]].values.ravel())
+    idle = [t for t in sorted(set(sched["HOME"])) if t not in playing][:2]
+    hypo = tb.predict_game(idle[0], idle[1], game_date=day)
+    assert "not on the schedule" in hypo["schedule_note"]
+
+    slate = tb.predict_games_on_date(day)
+    assert slate["n_games"] == listed["n_games"]
+    assert "record_on_finished_games" in slate  # synthetic games are all finished
+    assert all("model_correct" in p for p in slate["predictions"])
+
+
+def test_parse_schedule():
+    """Real NBA game IDs: keep regular season (002...), drop preseason, handle lost leading zeros."""
+    raw = pd.DataFrame({
+        "gameId": ["0012600010", "0022600123", 22600124],  # preseason, regular, regular as a number
+        "gameDateEst": ["2026-10-10T00:00:00Z", "2026-11-30T00:00:00Z", "2026-11-30T00:00:00Z"],
+        "gameDateTimeEst": ["2026-10-10T19:00:00Z", "2026-11-30T19:30:00Z", "2026-11-30T22:00:00Z"],
+        "homeTeam_teamTricode": ["LAL", "GSW", "BOS"], "awayTeam_teamTricode": ["SAS", "LAC", "NYK"],
+        "gameStatus": [3, 1, 1], "homeTeam_score": [110, 0, 0], "awayTeam_score": [100, 0, 0],
+    })
+    sched = data.parse_schedule(raw)
+    assert list(sched["GAME_ID"]) == ["0022600123", "0022600124"]
+    assert list(sched["GAME_DATE"]) == ["2026-11-30", "2026-11-30"]
+    assert list(sched["HOME"]) == ["GSW", "BOS"] and list(sched["TIME_ET"]) == ["07:30 PM", "10:00 PM"]
+    assert set(sched["STATUS"]) == {"scheduled"}
+
+
 def test_paired_compare():
     """Identical setups must tie; removing every useful feature must lose clearly."""
     from nba_agent import model

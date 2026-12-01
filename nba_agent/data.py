@@ -35,23 +35,109 @@ def fetch_season(season: str, pause: float = 1.0) -> pd.DataFrame:
     return df[KEEP_COLS]
 
 
+def cached_seasons() -> list[str]:
+    """Seasons that already have a CSV in data/, oldest first."""
+    return sorted(p.stem.replace("games_", "") for p in CACHE_DIR.glob("games_*.csv"))
+
+
+MAX_CACHE_AGE_HOURS = 12  # the season in progress is re-downloaded once its cache is older than this
+
+
+def season_for_date(day: str | pd.Timestamp | None = None) -> str:
+    """NBA season containing a date, e.g. 2026-11-30 -> '2026-27'. Seasons start in October."""
+    day = pd.Timestamp(day) if day is not None else pd.Timestamp.today()
+    start = day.year if day.month >= 9 else day.year - 1
+    return f"{start}-{(start + 1) % 100:02d}"
+
+
+def _is_stale(path: Path, season: str) -> bool:
+    """Only the current season changes, so only its cache can go stale."""
+    if season != season_for_date():
+        return False
+    age_hours = (time.time() - path.stat().st_mtime) / 3600
+    return age_hours > MAX_CACHE_AGE_HOURS
+
+
+def _read_or_fetch(path: Path, season: str, fetch, refresh: bool, **read_kw) -> pd.DataFrame:
+    """Use the cache unless it is missing, stale or a refresh is forced.
+    If a refresh fails (e.g. no network) but a cache exists, fall back to the cache."""
+    if path.exists() and not refresh and not _is_stale(path, season):
+        cached = pd.read_csv(path, **read_kw)
+        if not cached.empty:  # an empty cache is never trusted; fetch again
+            return cached
+    try:
+        df = fetch(season)
+    except Exception:
+        if path.exists():
+            return pd.read_csv(path, **read_kw)
+        raise
+    df.to_csv(path, index=False)
+    return df
+
+
 def load_games(seasons: list[str], refresh: bool = False) -> pd.DataFrame:
-    """Load several seasons, using cached CSVs when available."""
+    """Load several seasons, using cached CSVs when available.
+    The current season refreshes automatically once its cache is older than 12 hours."""
     CACHE_DIR.mkdir(exist_ok=True)
     frames = []
     for season in seasons:
         path = CACHE_DIR / f"games_{season}.csv"
-        if path.exists() and not refresh:
-            df = pd.read_csv(path, dtype={"GAME_ID": str})
-        else:
-            df = fetch_season(season)
-            df.to_csv(path, index=False)
+        df = _read_or_fetch(path, season, fetch_season, refresh, dtype={"GAME_ID": str})
         df["SEASON"] = season
         frames.append(df)
     games = pd.concat(frames, ignore_index=True)
     games["GAME_DATE"] = pd.to_datetime(games["GAME_DATE"])
     games["GAME_ID"] = games["GAME_ID"].astype(str)
     return games.dropna(subset=["WL"]).sort_values(["GAME_DATE", "GAME_ID"]).reset_index(drop=True)
+
+
+def fetch_schedule(season: str, pause: float = 1.0) -> pd.DataFrame:
+    """Full regular-season schedule for one season: date, home and away team, status, scores."""
+    from nba_api.stats.endpoints import scheduleleaguev2
+
+    raw = scheduleleaguev2.ScheduleLeagueV2(season=season, timeout=60).get_data_frames()[0]
+    time.sleep(pause)
+    return parse_schedule(raw)
+
+
+def parse_schedule(raw: pd.DataFrame) -> pd.DataFrame:
+    """Turn the raw ScheduleLeagueV2 table into our schedule format, regular season only.
+
+    NBA game IDs are 10 digits, e.g. '0022600123': the first three digits give the game
+    type (001 preseason, 002 regular season, 004 playoffs). IDs can arrive as numbers with
+    the leading zeros dropped, so they are padded back to 10 digits first.
+    """
+    ids = raw["gameId"].astype(str).str.replace(r"\.0$", "", regex=True).str.zfill(10)
+    raw = raw.assign(gameId=ids)
+    raw = raw[ids.str[:3] == "002"]
+    return pd.DataFrame({
+        "GAME_ID": raw["gameId"].astype(str),
+        "GAME_DATE": pd.to_datetime(raw["gameDateEst"]).dt.strftime("%Y-%m-%d"),
+        "TIME_ET": pd.to_datetime(raw["gameDateTimeEst"]).dt.strftime("%I:%M %p"),
+        "HOME": raw["homeTeam_teamTricode"], "AWAY": raw["awayTeam_teamTricode"],
+        "STATUS": raw["gameStatus"].map({1: "scheduled", 2: "in progress", 3: "final"}).fillna("scheduled"),
+        "HOME_SCORE": raw["homeTeam_score"], "AWAY_SCORE": raw["awayTeam_score"],
+    }).sort_values(["GAME_DATE", "GAME_ID"]).reset_index(drop=True)
+
+
+def load_schedule(season: str, refresh: bool = False) -> pd.DataFrame:
+    """Season schedule, cached like the game logs (current season refreshes every 12 hours)."""
+    CACHE_DIR.mkdir(exist_ok=True)
+    return _read_or_fetch(CACHE_DIR / f"schedule_{season}.csv", season, fetch_schedule, refresh,
+                          dtype={"GAME_ID": str})
+
+
+def schedule_from_games(games: pd.DataFrame) -> pd.DataFrame:
+    """Build a schedule table from played games (used for synthetic data and tests)."""
+    home = games[games["MATCHUP"].str.contains("vs.", regex=False)]
+    away = games[games["MATCHUP"].str.contains("@", regex=False)].set_index("GAME_ID")
+    return pd.DataFrame({
+        "GAME_ID": home["GAME_ID"].values,
+        "GAME_DATE": pd.to_datetime(home["GAME_DATE"]).dt.strftime("%Y-%m-%d").values,
+        "TIME_ET": "07:00 PM", "HOME": home["TEAM_ABBREVIATION"].values,
+        "AWAY": away.loc[home["GAME_ID"], "TEAM_ABBREVIATION"].values, "STATUS": "final",
+        "HOME_SCORE": home["PTS"].values, "AWAY_SCORE": away.loc[home["GAME_ID"], "PTS"].values,
+    })
 
 
 def make_synthetic_games(seasons: list[str], n_teams: int = 30, seed: int = 0) -> pd.DataFrame:

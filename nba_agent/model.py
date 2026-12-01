@@ -69,9 +69,18 @@ def cross_validate(feats: pd.DataFrame, n_splits: int = 5) -> pd.DataFrame:
     return summary.sort_values("log_loss_mean")
 
 
+def default_test_season(feats: pd.DataFrame) -> str:
+    """The latest *complete* season, so a season in progress doesn't give a tiny, noisy test set.
+    A season counts as complete if it has at least 80% as many games as the largest one."""
+    counts = feats.groupby("SEASON").size()
+    full = [s for s in counts[counts >= 0.8 * counts.max()].index if s != counts.index.min()]
+    return max(full) if full else feats["SEASON"].max()
+
+
 def holdout_season(feats: pd.DataFrame, test_season: str | None = None) -> tuple[pd.DataFrame, dict]:
-    """Train on all earlier seasons, test on one season (default: the most recent). Saves a calibration plot."""
-    test_season = test_season or feats["SEASON"].max()
+    """Train on all earlier seasons, test on one season (default: the latest complete one).
+    Saves a calibration plot."""
+    test_season = test_season or default_test_season(feats)
     train, test = feats[feats["SEASON"] < test_season], feats[feats["SEASON"] == test_season]
     if train.empty:
         raise ValueError("Holdout needs at least two seasons of data.")
@@ -108,7 +117,7 @@ def _plot_calibration(y, probs: dict, season: str) -> Path:
 def data_diagnostics(feats: pd.DataFrame, model_name: str = "logistic_regression") -> dict:
     """Facts about the training data that point to concrete improvements."""
     cols = feature_columns(feats)
-    test_season = feats["SEASON"].max()
+    test_season = default_test_season(feats)
     train, test = feats[feats["SEASON"] < test_season], feats[feats["SEASON"] == test_season]
     model = make_models()[model_name]
     model.fit(train[cols], train["HOME_WIN"])
@@ -221,8 +230,8 @@ def cross_validate_spread(feats: pd.DataFrame, n_splits: int = 5) -> pd.DataFram
 
 
 def holdout_spread(feats: pd.DataFrame, test_season: str | None = None) -> tuple[pd.DataFrame, dict]:
-    """Train the margin models on earlier seasons and test on one season (default: the latest)."""
-    test_season = test_season or feats["SEASON"].max()
+    """Train the margin models on earlier seasons and test on one season (default: the latest complete one)."""
+    test_season = test_season or default_test_season(feats)
     train, test = feats[feats["SEASON"] < test_season], feats[feats["SEASON"] == test_season]
     if train.empty:
         raise ValueError("Holdout needs at least two seasons of data.")

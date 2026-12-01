@@ -10,7 +10,7 @@ import argparse
 import pandas as pd
 
 from nba_agent import data
-from nba_agent.agent import DEFAULT_SEASONS, Toolbox, run_agent
+from nba_agent.agent import COMPLETED_SEASONS, DEFAULT_SEASONS, Toolbox, run_agent
 
 pd.set_option("display.width", 160)
 pd.set_option("display.max_columns", None)
@@ -54,18 +54,21 @@ def chat(tb: Toolbox):
 def update(seasons):
     """Refresh the cached CSVs. Run locally, then commit data/ so the web app gets new games."""
     games = data.load_games(seasons, refresh=True)
+    for season in seasons:
+        data.load_schedule(season, refresh=True)
     print(f"Saved {len(games) // 2} games through {games['GAME_DATE'].max().date()} "
-          f"for seasons {', '.join(seasons)} in data/")
+          f"and schedules for seasons {', '.join(seasons)} in data/")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("command", choices=["evaluate", "agent", "update"])
     ap.add_argument("--synthetic", action="store_true", help="use fake data (offline testing only)")
-    ap.add_argument("--seasons", nargs="+", default=DEFAULT_SEASONS)
+    ap.add_argument("--seasons", nargs="+", default=None,
+                    help="default: last 3 completed seasons for evaluate, current + 2 previous otherwise")
     args = ap.parse_args()
     if args.command == "update":
-        update(args.seasons)
+        update(args.seasons or DEFAULT_SEASONS)
     else:
         tb = Toolbox(synthetic=args.synthetic)
-        evaluate(tb, args.seasons) if args.command == "evaluate" else chat(tb)
+        evaluate(tb, args.seasons or COMPLETED_SEASONS) if args.command == "evaluate" else chat(tb)
